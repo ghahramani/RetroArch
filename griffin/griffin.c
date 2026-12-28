@@ -2344,6 +2344,9 @@ SMB CLIENT
 #include "../libretro-common/net/net_nfs3.c"
 #include "../libretro-common/vfs/vfs_implementation_nfs.c"
 #endif
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+#include "../network/net_dir_stage.c"
+#endif
 /* Always: statically linked cores read ahead through it too */
 #include "../libretro-common/vfs/vfs_prefetch.c"
 

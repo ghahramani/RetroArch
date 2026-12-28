@@ -3418,6 +3418,10 @@ else ifeq ($(HAVE_SMBCLIENT), 1)
    OBJ += $(LIBRETRO_COMM_DIR)/vfs/vfs_implementation_smb.o
 endif
 
+ifneq (,$(filter 1,$(HAVE_RETRONFS) $(HAVE_RETROSMB) $(HAVE_SMBCLIENT)))
+   OBJ += network/net_dir_stage.o
+endif
+
 #####################################
 ### Android Play Feature Delivery ###
 ### (Play Store build core        ###

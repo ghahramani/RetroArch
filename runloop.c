@@ -107,6 +107,9 @@
 #include <switch.h>
 #include "os/libnx/switch_performance_profiles.h"
 #endif
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+#include "network/net_dir_stage.h"
+#endif
 
 #if defined(ANDROID)
 #include "os/android/play_feature_delivery.h"
@@ -3292,22 +3295,50 @@ bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data)
                else /* If content path is empty, fall back to global system dir path */
                   *(const char**)data = dir_system;
 
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+               if (net_dir_stage_is_network_path(*(const char**)data))
+               {
+                  const char *staged = net_dir_stage_get_system_dir();
+                  if (staged)
+                     *(const char**)data = staged;
+               }
+#endif
                RARCH_LOG("[Environ] GET_SYSTEM_DIRECTORY: \"%s\".\n",
                      *(const char**)data);
             }
             else
             {
-               *(const char**)data = dir_system;
+               const char *resolved_dir = dir_system;
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+               if (net_dir_stage_is_network_path(dir_system))
+               {
+                  const char *staged = net_dir_stage_get_system_dir();
+                  if (staged)
+                     resolved_dir = staged;
+               }
+#endif
+               *(const char**)data = resolved_dir;
                RARCH_LOG("[Environ] GET_SYSTEM_DIRECTORY: \"%s\".\n",
-                         dir_system);
+                         resolved_dir);
             }
          }
          break;
 
       case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
-         *(const char**)data = runloop_st->savefile_dir;
-         RARCH_LOG("[Environ] GET_SAVE_DIRECTORY: \"%s\".\n",
-               runloop_st->savefile_dir);
+         {
+            const char *resolved_save_dir = runloop_st->savefile_dir;
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+            if (net_dir_stage_is_network_path(resolved_save_dir))
+            {
+               const char *staged = net_dir_stage_get_save_dir();
+               if (staged)
+                  resolved_save_dir = staged;
+            }
+#endif
+            *(const char**)data = resolved_save_dir;
+            RARCH_LOG("[Environ] GET_SAVE_DIRECTORY: \"%s\".\n",
+                  resolved_save_dir);
+         }
          break;
 
       case RETRO_ENVIRONMENT_GET_USERNAME:
@@ -7741,6 +7772,44 @@ bool runloop_event_init_core(
 
    /* Set save redirection paths */
    runloop_path_set_redirect(settings, old_savefile_dir, old_savestate_dir);
+
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+   {
+      const char *cache_dir = settings->paths.directory_cache;
+      const char *sys_dir   = settings->paths.directory_system;
+      char cache_dir_buf[PATH_MAX_LENGTH];
+      char sys_dir_buf[PATH_MAX_LENGTH];
+      core_info_t *core_info = NULL;
+
+      if (!cache_dir || !*cache_dir || net_dir_stage_is_network_path(cache_dir))
+         cache_dir = g_defaults.dirs[DEFAULT_DIR_CACHE];
+      if (!cache_dir || !*cache_dir || net_dir_stage_is_network_path(cache_dir))
+      {
+         char app_dir[PATH_MAX_LENGTH];
+         if (fill_pathname_application_data(app_dir, sizeof(app_dir)))
+         {
+            fill_pathname_join_special(cache_dir_buf, app_dir, "cache",
+                  sizeof(cache_dir_buf));
+            cache_dir = cache_dir_buf;
+         }
+      }
+
+      if ((!sys_dir || !*sys_dir) || settings->bools.systemfiles_in_content_dir)
+      {
+         const char *fullpath = path_get(RARCH_PATH_CONTENT);
+         if (fullpath && *fullpath)
+         {
+            fill_pathname_basedir(sys_dir_buf, fullpath, sizeof(sys_dir_buf));
+            sys_dir = sys_dir_buf;
+         }
+      }
+
+      core_info_get_current_core(&core_info);
+      net_dir_stage_prepare_system(sys_dir, cache_dir, core_info);
+      net_dir_stage_prepare_save(runloop_st->savefile_dir, cache_dir,
+            runloop_st->runtime_content_path_basename);
+   }
+#endif
 
    /* Set core environment.  A core declares no-game support from
     * retro_set_environment, so the flag starts clear for this one. */

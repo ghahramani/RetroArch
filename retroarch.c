@@ -81,6 +81,9 @@
 #ifdef HAVE_NFSCLIENT
 #include "libretro-common/vfs/vfs_implementation_nfs.h"
 #endif
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+#include "network/net_dir_stage.h"
+#endif
 
 #include <features/features_cpu.h>
 
@@ -3945,6 +3948,9 @@ static void command_event_core_deinit_finish(void)
 {
    runloop_state_t *runloop_st = runloop_state_get_ptr();
    command_event_finish_content_deinit();
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+   net_dir_stage_finish();
+#endif
 #ifdef HAVE_SMBCLIENT
    {
       unsigned w, d;
@@ -4201,21 +4207,28 @@ bool command_event(enum event_command cmd, void *data)
 #endif
          return event_load_save_files(runloop_st->flags & RUNLOOP_FLAG_IS_SRAM_LOAD_DISABLED);
       case CMD_EVENT_SAVE_FILES:
-         return event_save_files(
-               runloop_st->flags & RUNLOOP_FLAG_USE_SRAM,
+         {
+            bool saved = event_save_files(
+                  runloop_st->flags & RUNLOOP_FLAG_USE_SRAM,
 #if defined(HAVE_COMPRESSION)
-               settings->bools.save_file_compression,
+                  settings->bools.save_file_compression,
 #else
-               false,
+                  false,
 #endif
 #ifdef HAVE_CHEATS
-               settings->paths.path_cheat_database,
-               settings->paths.path_cheat_user
+                  settings->paths.path_cheat_database,
+                  settings->paths.path_cheat_user
 #else
-               NULL,
-               NULL
+                  NULL,
+                  NULL
 #endif
-         );
+            );
+#if defined(HAVE_SMBCLIENT) || defined(HAVE_NFSCLIENT)
+            if (!net_dir_stage_flush_saves())
+               saved = false;
+#endif
+            return saved;
+         }
       case CMD_EVENT_OVERLAY_UNLOAD:
 #ifdef HAVE_OVERLAY
          input_overlay_unload();
