@@ -3328,6 +3328,14 @@ int64_t retro_vfs_file_truncate_impl(libretro_vfs_implementation_file *stream, i
    int     fd     = -1;
    int     done   = 0;
    int64_t fp_pos = -1; /* the stdio stream's, to go back to */
+#ifdef HAVE_SMBCLIENT
+   if (stream && stream->scheme == VFS_SCHEME_SMB)
+      return retro_vfs_file_truncate_smb(stream, len);
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (stream && stream->scheme == VFS_SCHEME_NFS)
+      return retro_vfs_file_truncate_nfs(stream, len);
+#endif
 #ifdef VFS_NATIVE
    /* The handle's end moved to @len, after the writes the buffer holds;
     * what it held as read may lie past the new end */
@@ -4292,6 +4300,14 @@ int retro_vfs_file_remove_impl(const char *path)
    {
       int ret          = -1;
 
+#ifdef HAVE_SMBCLIENT
+      if (path_is_smb(path))
+         return retro_vfs_file_remove_smb(path);
+#endif
+#ifdef HAVE_NFSCLIENT
+      if (path_is_nfs(path))
+         return retro_vfs_file_remove_nfs(path);
+#endif
 #if defined(ANDROID) && defined(HAVE_SAF)
       if (path_is_saf(path))
       {
@@ -4438,6 +4454,22 @@ static int win32_rename_replace_local(const char *old_local,
 
 int retro_vfs_file_rename_impl(const char *old_path, const char *new_path)
 {
+#ifdef HAVE_SMBCLIENT
+   if (path_is_smb(old_path) || path_is_smb(new_path))
+   {
+      if (path_is_smb(old_path) && path_is_smb(new_path))
+         return retro_vfs_file_rename_smb(old_path, new_path);
+      return -1;
+   }
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (path_is_nfs(old_path) || path_is_nfs(new_path))
+   {
+      if (path_is_nfs(old_path) && path_is_nfs(new_path))
+         return retro_vfs_file_rename_nfs(old_path, new_path);
+      return -1;
+   }
+#endif
 #if defined(ANDROID) && defined(HAVE_SAF)
       if (path_is_saf(old_path) && path_is_saf(new_path))
       {
@@ -5814,11 +5846,11 @@ static int retro_vfs_stat_full(const char *path, int64_t *size, int64_t *mtime)
 
 #ifdef HAVE_SMBCLIENT
    if (path_is_smb(path))
-      return retro_vfs_stat_smb(path, size);
+      return retro_vfs_stat_mtime_smb(path, size, mtime);
 #endif
 #ifdef HAVE_NFSCLIENT
    if (path_is_nfs(path))
-      return retro_vfs_stat_nfs(path, size);
+      return retro_vfs_stat_mtime_nfs(path, size, mtime);
 #endif
 
 #if defined(ANDROID) && defined(HAVE_SAF)
@@ -6035,7 +6067,7 @@ int retro_vfs_get_mtime_impl(const char *path, int64_t *mtime)
    if (!mtime)
       return -1;
 
-   /* The SMB/SAF stat helpers leave @mtime untouched; a sentinel that
+   /* The SAF stat helper leaves @mtime untouched; a sentinel that
     * no real file system reports tells those cases apart from a genuine
     * timestamp. */
    t     = INT64_MIN;
@@ -6079,6 +6111,14 @@ int retro_vfs_stat_impl(const char *path, int32_t *size)
 
 int retro_vfs_mkdir_impl(const char *dir)
 {
+#ifdef HAVE_SMBCLIENT
+   if (path_is_smb(dir))
+      return retro_vfs_mkdir_smb(dir);
+#endif
+#ifdef HAVE_NFSCLIENT
+   if (path_is_nfs(dir))
+      return retro_vfs_mkdir_nfs(dir);
+#endif
 #if defined(ANDROID) && defined(HAVE_SAF)
    if (path_is_saf(dir))
    {

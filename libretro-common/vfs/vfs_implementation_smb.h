@@ -115,10 +115,14 @@ int64_t retro_vfs_file_view_smb(libretro_vfs_implementation_file *stream,
         uint64_t len, const uint8_t **ptr);
 int64_t retro_vfs_file_write_smb(libretro_vfs_implementation_file *stream,
         const void *s, uint64_t len);
+int64_t retro_vfs_file_truncate_smb(libretro_vfs_implementation_file *stream,
+        int64_t len);
 int64_t retro_vfs_file_seek_smb(libretro_vfs_implementation_file *stream,
         int64_t offset, int whence);
 int64_t retro_vfs_file_tell_smb(libretro_vfs_implementation_file *stream);
 int     retro_vfs_file_close_smb(libretro_vfs_implementation_file *stream);
+int     retro_vfs_file_remove_smb(const char *path);
+int     retro_vfs_file_rename_smb(const char *old_path, const char *new_path);
 
 /* Nonblocking discovery. Time is supplied in monotonic microseconds.
  * Poll returns true when complete; host strings are borrowed until free. */
@@ -130,6 +134,7 @@ const char *smb_discovery_host(const struct smb_discovery *d, unsigned i);
 void smb_discovery_free(struct smb_discovery *d);
 
 /* Directory operations */
+int                 retro_vfs_mkdir_smb(const char *dir);
 smb_dir_handle* retro_vfs_opendir_smb(const char *path, bool include_hidden);
 struct smbc_dirent* retro_vfs_readdir_smb(smb_dir_handle* dh);
 /* Current listing metadata only; no SMB requests. Valid until readdir/close.
@@ -139,6 +144,7 @@ int                 retro_vfs_closedir_smb(smb_dir_handle* dh);
 
 /* Stat */
 int retro_vfs_stat_smb(const char *path, int64_t *size);
+int retro_vfs_stat_mtime_smb(const char *path, int64_t *size, int64_t *mtime);
 
 /* Errors */
 int retro_vfs_file_error_smb(libretro_vfs_implementation_file *stream);

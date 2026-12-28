@@ -667,13 +667,15 @@ bool retro_vfs_file_open_nfs(libretro_vfs_implementation_file *stream,
    int flags = 0;
    (void)hints;
 
-   switch (mode & 0xf)
+   switch (mode & (RETRO_VFS_FILE_ACCESS_READ | RETRO_VFS_FILE_ACCESS_WRITE))
    {
       case RETRO_VFS_FILE_ACCESS_READ:
          flags = RNFS_O_RDONLY;
          break;
       case RETRO_VFS_FILE_ACCESS_WRITE:
-         flags = RNFS_O_WRONLY | RNFS_O_CREAT | RNFS_O_TRUNC;
+         flags = RNFS_O_WRONLY | RNFS_O_CREAT;
+         if (!(mode & RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING))
+            flags |= RNFS_O_TRUNC;
          break;
       case RETRO_VFS_FILE_ACCESS_READ_WRITE:
          flags = RNFS_O_RDWR | RNFS_O_CREAT;
@@ -794,6 +796,22 @@ int64_t retro_vfs_file_write_nfs(libretro_vfs_implementation_file *stream,
    return r;
 }
 
+int64_t retro_vfs_file_truncate_nfs(libretro_vfs_implementation_file *stream,
+      int64_t len)
+{
+   struct nfs_stream *ns = (struct nfs_stream*)stream->nfs_fh;
+   struct nfs_slot *slot;
+   struct rnfs_ctx *c;
+   int r;
+   if (!ns || len < 0 || !(c = nfs_stream_take(ns, &slot)))
+      return -1;
+   r = rnfs_ftruncate(c, ns->f, (uint64_t)len);
+   if (r != 0)
+      nfs_note_error(rnfs_get_error(c));
+   nfs_give(c, slot);
+   return r == 0 ? 0 : -1;
+}
+
 int64_t retro_vfs_file_seek_nfs(libretro_vfs_implementation_file *stream,
       int64_t offset, int whence)
 {
@@ -855,7 +873,7 @@ int retro_vfs_file_error_nfs(libretro_vfs_implementation_file *stream)
    return 0;
 }
 
-int retro_vfs_stat_nfs(const char *path, int64_t *size)
+int retro_vfs_stat_mtime_nfs(const char *path, int64_t *size, int64_t *mtime)
 {
    char server[256], rel[PATH_MAX_LENGTH];
    const char *export_path;
@@ -872,9 +890,143 @@ int retro_vfs_stat_nfs(const char *path, int64_t *size)
       if (rnfs_stat(c, rel, &st) == 0)
       {
          if (size)
-            *size = (int64_t)st.size;
+            *size = (st.size > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)st.size;
+         if (mtime)
+            *mtime = (int64_t)st.mtime;
          ret = RETRO_VFS_STAT_IS_VALID | (st.is_dir ? RETRO_VFS_STAT_IS_DIRECTORY : 0);
       }
+      nfs_give(c, slot);
+   }
+   nfs_cfg_leave(h);
+   return ret;
+}
+
+int retro_vfs_stat_nfs(const char *path, int64_t *size)
+{
+   return retro_vfs_stat_mtime_nfs(path, size, NULL);
+}
+
+int retro_vfs_file_remove_nfs(const char *path)
+{
+   char server[256], rel[PATH_MAX_LENGTH];
+   const char *export_path;
+   struct nfs_params want;
+   struct nfs_slot *slot;
+   struct rnfs_ctx *c;
+   vfs_cfg_hdr_t *h;
+   int ret = -1;
+   if (!nfs_resolve(path, server, sizeof(server), &export_path, rel, sizeof(rel), &want, &h))
+      return -1;
+   if ((c = nfs_take_resolved(server, export_path, rel, &want, &slot)))
+   {
+      if (rnfs_unlink(c, rel) == 0)
+         ret = 0;
+      else
+         nfs_note_error(rnfs_get_error(c));
+      nfs_give(c, slot);
+   }
+   nfs_cfg_leave(h);
+   return ret;
+}
+
+int retro_vfs_file_rename_nfs(const char *old_path, const char *new_path)
+{
+   char old_server[256], new_server[256];
+   char old_rel[PATH_MAX_LENGTH], new_rel[PATH_MAX_LENGTH];
+   const char *old_export, *new_export;
+   struct nfs_params old_want, new_want;
+   struct nfs_slot *slot;
+   struct rnfs_ctx *c;
+   vfs_cfg_hdr_t *old_h = NULL, *new_h = NULL;
+   int ret = -1;
+
+   if (!nfs_resolve(old_path, old_server, sizeof(old_server), &old_export,
+            old_rel, sizeof(old_rel), &old_want, &old_h))
+      return -1;
+   if (!nfs_resolve(new_path, new_server, sizeof(new_server), &new_export,
+            new_rel, sizeof(new_rel), &new_want, &new_h))
+   {
+      nfs_cfg_leave(old_h);
+      return -1;
+   }
+   if (!string_is_equal_noncase(old_server, new_server))
+   {
+      nfs_note_error("cross-server NFS rename is not supported");
+      nfs_cfg_leave(new_h);
+      nfs_cfg_leave(old_h);
+      return -1;
+   }
+   if (old_export && new_export && !string_is_equal(old_export, new_export))
+   {
+      nfs_note_error("cross-export NFS rename is not supported");
+      nfs_cfg_leave(new_h);
+      nfs_cfg_leave(old_h);
+      return -1;
+   }
+   if ((c = nfs_take_resolved(old_server, old_export, old_rel, &old_want, &slot)))
+   {
+      /* When export was auto-discovered from old_rel, strip the same
+       * export prefix from new_rel if new_export was also NULL. */
+      const char *resolved_exp = rnfs_get_export(c);
+      const char *dst_rel      = new_rel;
+      if (!new_export && resolved_exp && *resolved_exp)
+      {
+         const char *ep = resolved_exp;
+         size_t elen;
+         while (*ep == '/')
+            ep++;
+         elen = strlen(ep);
+         if (elen > 0 && strncmp(new_rel, ep, elen) == 0
+               && (new_rel[elen] == '/' || new_rel[elen] == '\0'))
+         {
+            dst_rel = new_rel + elen;
+            while (*dst_rel == '/')
+               dst_rel++;
+         }
+         else if (elen > 0)
+         {
+            nfs_note_error("cross-export NFS rename is not supported");
+            nfs_give(c, slot);
+            nfs_cfg_leave(new_h);
+            nfs_cfg_leave(old_h);
+            return -1;
+         }
+      }
+      if (rnfs_rename(c, old_rel, dst_rel) == 0)
+         ret = 0;
+      else
+         nfs_note_error(rnfs_get_error(c));
+      nfs_give(c, slot);
+   }
+   nfs_cfg_leave(new_h);
+   nfs_cfg_leave(old_h);
+   return ret;
+}
+
+int retro_vfs_mkdir_nfs(const char *dir)
+{
+   char server[256], rel[PATH_MAX_LENGTH];
+   const char *export_path;
+   struct nfs_params want;
+   struct nfs_slot *slot;
+   struct rnfs_ctx *c;
+   vfs_cfg_hdr_t *h;
+   int ret = -1;
+   if (!nfs_resolve(dir, server, sizeof(server), &export_path, rel, sizeof(rel), &want, &h))
+      return -1;
+   if (!rel[0])
+   {
+      nfs_cfg_leave(h);
+      return -2;
+   }
+   if ((c = nfs_take_resolved(server, export_path, rel, &want, &slot)))
+   {
+      if (rnfs_mkdir(c, rel) == 0)
+         ret = 0;
+      else if (rnfs_get_status(c) == 17) /* NFS3ERR_EXIST / NFS4ERR_EXIST */
+         ret = -2;
+      else
+         nfs_note_error(rnfs_get_error(c));
       nfs_give(c, slot);
    }
    nfs_cfg_leave(h);

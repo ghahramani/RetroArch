@@ -1750,6 +1750,37 @@ int64_t retro_vfs_file_write_smb(libretro_vfs_implementation_file *stream,
    return (int64_t)total;
 }
 
+int64_t retro_vfs_file_truncate_smb(libretro_vfs_implementation_file *stream,
+   int64_t len)
+{
+   struct smb2_context *ctx;
+   struct smb2fh *fh;
+   int ret;
+
+   if (!stream || len < 0 || !stream->smb_fh || !stream->smb_ctx)
+      return -1;
+
+   ctx = (struct smb2_context *)(void *)(uintptr_t)stream->smb_ctx;
+   if (!smb_ctx_active(ctx))
+   {
+      if (!smb_stream_mend(stream))
+         return -1;
+      ctx = (struct smb2_context *)(void *)(uintptr_t)stream->smb_ctx;
+   }
+
+   fh = (struct smb2fh *)(intptr_t)stream->smb_fh;
+   if (!fh)
+      return -1;
+
+   ret = smb2_ftruncate(ctx, fh, (uint64_t)len);
+   if (ret < 0)
+   {
+      smb_note_error("truncate", smb2_get_error(ctx));
+      return -1;
+   }
+   return 0;
+}
+
 int64_t retro_vfs_file_seek_smb(libretro_vfs_implementation_file *stream,
    int64_t offset, int whence)
 {
@@ -2027,7 +2058,22 @@ int retro_vfs_closedir_smb(smb_dir_handle* dh)
    return 0;
 }
 
-int retro_vfs_stat_smb(const char *path, int64_t *size)
+static bool smb_prepare_rel(const char *path, char *share, size_t share_size,
+      char *rel_path, size_t rel_size)
+{
+   smb_effective_share(path, share, share_size);
+   if (!*share || string_is_equal(path, SMB_PREFIX))
+      return false;
+   if (!smb_build_path(rel_path, rel_size, path))
+      return false;
+   if (rel_path[0] == '/' && rel_path[1] == '\0')
+      rel_path[0] = '\0';
+   else if (rel_path[0] == '/' && rel_path[1] != '\0')
+      memmove(rel_path, rel_path + 1, strlen(rel_path));
+   return true;
+}
+
+int retro_vfs_stat_mtime_smb(const char *path, int64_t *size, int64_t *mtime)
 {
    char rel_path[PATH_MAX_LENGTH];
    char share[256];
@@ -2038,7 +2084,9 @@ int retro_vfs_stat_smb(const char *path, int64_t *size)
 
    smb_effective_share(path, share, sizeof(share));
 
-   /* The discovery root, server root and shares are directories. */
+   /* The discovery root, server root and shares are virtual directories
+    * with no server timestamp; leave @mtime untouched so
+    * retro_vfs_get_mtime_impl reports unavailable rather than epoch 0. */
    if (!*share || string_is_equal(path, SMB_PREFIX))
    {
       if (size)
@@ -2082,9 +2130,140 @@ int retro_vfs_stat_smb(const char *path, int64_t *size)
       *size = (st.smb2_size > (uint64_t)INT64_MAX)
          ? INT64_MAX
          : (int64_t)st.smb2_size;
+   if (mtime)
+      *mtime = (int64_t)st.smb2_mtime;
 
    return RETRO_VFS_STAT_IS_VALID |
          (st.smb2_type == SMB2_TYPE_DIRECTORY ? RETRO_VFS_STAT_IS_DIRECTORY : 0);
+}
+
+int retro_vfs_stat_smb(const char *path, int64_t *size)
+{
+   return retro_vfs_stat_mtime_smb(path, size, NULL);
+}
+
+int retro_vfs_mkdir_smb(const char *dir)
+{
+   char rel_path[PATH_MAX_LENGTH];
+   char share[256];
+   struct smb2_context *smb_context, *fresh;
+   struct smb_slot *slot;
+   bool dead = false;
+   int rc;
+
+   if (!smb_prepare_rel(dir, share, sizeof(share), rel_path, sizeof(rel_path)))
+      return -1;
+   if (!rel_path[0])
+      return -2;
+   if (!(smb_context = smb_take(share, &slot)))
+      return -1;
+   rc = smb2_mkdir(smb_context, rel_path);
+   if (rc < 0 && rc != -EEXIST)
+   {
+      if ((fresh = smb_heal(smb_context, slot, share, &dead)))
+      {
+         smb_context = fresh;
+         rc = smb2_mkdir(smb_context, rel_path);
+      }
+      if (rc < 0 && rc != -EEXIST)
+      {
+         smb_note_error("mkdir", smb2_get_error(smb_context));
+         smb_drop(smb_context, slot, dead);
+         return -1;
+      }
+   }
+   smb_give(smb_context, slot);
+   return rc == -EEXIST ? -2 : 0;
+}
+
+int retro_vfs_file_remove_smb(const char *path)
+{
+   char rel_path[PATH_MAX_LENGTH];
+   char share[256];
+   struct smb2_context *smb_context, *fresh;
+   struct smb_slot *slot;
+   bool dead = false;
+   int rc;
+
+   if (!smb_prepare_rel(path, share, sizeof(share), rel_path, sizeof(rel_path))
+         || !rel_path[0])
+      return -1;
+   if (!(smb_context = smb_take(share, &slot)))
+      return -1;
+   rc = smb2_unlink(smb_context, rel_path);
+#ifndef HAVE_RETROSMB
+   if (rc == -EISDIR)
+      rc = smb2_rmdir(smb_context, rel_path);
+#endif
+   if (rc < 0)
+   {
+      if ((fresh = smb_heal(smb_context, slot, share, &dead)))
+      {
+         smb_context = fresh;
+         rc = smb2_unlink(smb_context, rel_path);
+#ifndef HAVE_RETROSMB
+         if (rc == -EISDIR)
+            rc = smb2_rmdir(smb_context, rel_path);
+#endif
+      }
+      if (rc < 0)
+      {
+         smb_note_error("remove", smb2_get_error(smb_context));
+         smb_drop(smb_context, slot, dead);
+         return -1;
+      }
+   }
+   smb_give(smb_context, slot);
+   return 0;
+}
+
+int retro_vfs_file_rename_smb(const char *old_path, const char *new_path)
+{
+   char old_rel[PATH_MAX_LENGTH], new_rel[PATH_MAX_LENGTH];
+   char old_share[256], new_share[256];
+   struct smb2_context *smb_context, *fresh;
+   struct smb_slot *slot;
+   bool dead = false;
+   int rc;
+
+   if (!smb_prepare_rel(old_path, old_share, sizeof(old_share), old_rel, sizeof(old_rel))
+         || !smb_prepare_rel(new_path, new_share, sizeof(new_share), new_rel, sizeof(new_rel))
+         || !old_rel[0] || !new_rel[0])
+      return -1;
+   if (!string_is_equal_noncase(old_share, new_share))
+   {
+      smb_note_error("rename", "cross-share SMB rename is not supported");
+      return -1;
+   }
+   if (!(smb_context = smb_take(old_share, &slot)))
+      return -1;
+   rc = smb2_rename(smb_context, old_rel, new_rel);
+   if (rc == -EEXIST)
+   {
+      smb2_unlink(smb_context, new_rel);
+      rc = smb2_rename(smb_context, old_rel, new_rel);
+   }
+   if (rc < 0)
+   {
+      if ((fresh = smb_heal(smb_context, slot, old_share, &dead)))
+      {
+         smb_context = fresh;
+         rc = smb2_rename(smb_context, old_rel, new_rel);
+         if (rc == -EEXIST)
+         {
+            smb2_unlink(smb_context, new_rel);
+            rc = smb2_rename(smb_context, old_rel, new_rel);
+         }
+      }
+      if (rc < 0)
+      {
+         smb_note_error("rename", smb2_get_error(smb_context));
+         smb_drop(smb_context, slot, dead);
+         return -1;
+      }
+   }
+   smb_give(smb_context, slot);
+   return 0;
 }
 
 int retro_vfs_file_error_smb(libretro_vfs_implementation_file *stream)

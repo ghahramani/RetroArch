@@ -81,18 +81,24 @@ int64_t retro_vfs_file_view_nfs(libretro_vfs_implementation_file *stream,
       uint64_t len, const uint8_t **ptr);
 int64_t retro_vfs_file_write_nfs(libretro_vfs_implementation_file *stream,
       const void *s, uint64_t len);
+int64_t retro_vfs_file_truncate_nfs(libretro_vfs_implementation_file *stream,
+      int64_t len);
 int64_t retro_vfs_file_seek_nfs(libretro_vfs_implementation_file *stream,
       int64_t offset, int whence);
 int64_t retro_vfs_file_tell_nfs(libretro_vfs_implementation_file *stream);
 int retro_vfs_file_close_nfs(libretro_vfs_implementation_file *stream);
+int retro_vfs_file_remove_nfs(const char *path);
+int retro_vfs_file_rename_nfs(const char *old_path, const char *new_path);
 
 /* Directory operations */
+int retro_vfs_mkdir_nfs(const char *dir);
 nfs_dir_handle *retro_vfs_opendir_nfs(const char *path, bool include_hidden);
 struct nfs_dirent *retro_vfs_readdir_nfs(nfs_dir_handle *dh);
 int retro_vfs_closedir_nfs(nfs_dir_handle *dh);
 
 /* Stat / error / lifecycle */
 int retro_vfs_stat_nfs(const char *path, int64_t *size);
+int retro_vfs_stat_mtime_nfs(const char *path, int64_t *size, int64_t *mtime);
 int retro_vfs_file_error_nfs(libretro_vfs_implementation_file *stream);
 void nfs_shutdown(void);
 
