@@ -10,6 +10,7 @@
 #include <encodings/base64.h>
 #include <features/features_cpu.h>
 #include <file/file_path.h>
+#include <formats/rjson.h>
 #include <formats/rxml.h>
 #include <lists/dir_list.h>
 #include <lrc_hash.h>
@@ -31,6 +32,8 @@
 
 #define ROMM_API            "/api/sync/retroarch"
 #define ROMM_ROOT           ROMM_API "/roms/"
+#define ROMM_PLATFORMS_API  "/api/platforms"
+#define ROMM_FIRMWARE_API   "/api/firmware"
 #define ROMM_MAX_XML        (32 * 1024 * 1024)
 #define ROMM_PLAYLIST       "RomM - "
 #define ROMM_URI_MARKER     ".uri"
@@ -70,6 +73,7 @@ typedef struct
    char propfind_hdr[NAME_MAX_LENGTH * 3 + 160];
    char playlists[DIR_MAX_LENGTH];
    char content[DIR_MAX_LENGTH];
+   char system_dir[DIR_MAX_LENGTH];
    char cache[PATH_MAX_LENGTH];
    char current[PATH_MAX_LENGTH];
    char uri[PATH_MAX_LENGTH];
@@ -85,6 +89,8 @@ typedef struct
    bool transient;
    bool trimmed;
    bool kept_active;
+   bool json_get;
+   bool fw_download;
 } romm_job_t;
 
 /* Only the menu/main thread accesses these. A worker owns its snapshot until
@@ -259,6 +265,8 @@ static bool romm_configure(romm_job_t *job, settings_t *settings)
          sizeof(job->playlists));
    strlcpy(job->content, settings->paths.directory_menu_content,
          sizeof(job->content));
+   strlcpy(job->system_dir, settings->paths.directory_system,
+         sizeof(job->system_dir));
    job->limit = romm_cache_limit(settings);
    if (runloop_get_flags() & RUNLOOP_FLAG_CORE_RUNNING)
    {
@@ -608,6 +616,8 @@ static bool romm_receive(void *data, const void *bytes, size_t len)
    {
       if (net_http_status(job->http) != 200)
          return true;
+      if (job->fw_download)
+         return filestream_write(job->output, bytes, len) == (int64_t)len;
       if (!job->trimmed)
       {
          const char *cl = net_http_header(job->http, "Content-Length");
@@ -677,11 +687,11 @@ static bool romm_request(romm_job_t *job, bool redirected)
    if (retro_atomic_load_acquire_int(&job->cancel))
       return false;
    conn = net_http_connection_new(job->url,
-         job->output ? "GET" : "PROPFIND", NULL);
+         (job->output || job->json_get) ? "GET" : "PROPFIND", NULL);
    if (!conn)
       return false;
    net_http_connection_set_headers(conn,
-         job->output ? job->auth : job->propfind_hdr);
+         (job->output || job->json_get) ? job->auth : job->propfind_hdr);
    net_http_connection_set_redirects(conn, false);
    net_http_connection_set_sink(conn, romm_receive, job);
    if (net_http_connection_iterate(conn) && net_http_connection_done(conn))
@@ -716,7 +726,8 @@ static bool romm_request(romm_job_t *job, bool redirected)
       }
    }
    else
-      ok = !net_http_error(job->http) && status == (job->output ? 200 : 207);
+      ok = !net_http_error(job->http)
+         && status == ((job->output || job->json_get) ? 200 : 207);
    if (!ok && !follow)
       RARCH_WARN("[RomM] Request failed (HTTP %d).\n", status);
 end:
@@ -1078,6 +1089,376 @@ static bool romm_refresh(romm_job_t *job)
    return ok;
 }
 
+typedef struct
+{
+   int64_t id;
+   char    file_name[NAME_MAX_LENGTH];
+   bool    missing_from_fs;
+} romm_fw_entry_t;
+
+typedef struct
+{
+   romm_fw_entry_t *items;
+   size_t           count;
+   size_t           capacity;
+} romm_fw_list_t;
+
+static void romm_fw_list_free(romm_fw_list_t *list)
+{
+   free(list->items);
+   list->items    = NULL;
+   list->count    = 0;
+   list->capacity = 0;
+}
+
+static bool romm_fw_list_push(romm_fw_list_t *list, const romm_fw_entry_t *entry)
+{
+   if (entry->id <= 0 || entry->missing_from_fs || !romm_component(entry->file_name))
+      return false;
+   if (list->count == list->capacity)
+   {
+      size_t cap = list->capacity ? list->capacity * 2 : 8;
+      romm_fw_entry_t *grown = (romm_fw_entry_t*)realloc(
+            list->items, cap * sizeof(*grown));
+      if (!grown)
+         return false;
+      list->items    = grown;
+      list->capacity = cap;
+   }
+   list->items[list->count++] = *entry;
+   return true;
+}
+
+static int64_t romm_parse_i64(const char *s, size_t len)
+{
+   char buf[32];
+   size_t n;
+   if (!s || !len)
+      return 0;
+   n = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+   memcpy(buf, s, n);
+   buf[n] = '\0';
+   return (int64_t)strtoll(buf, NULL, 10);
+}
+
+static bool romm_parse_firmware_list(const char *buf, size_t len, romm_fw_list_t *out)
+{
+   rjson_t *json;
+   char key[64];
+   romm_fw_entry_t cur;
+   bool in_item = false;
+   enum rjson_type tok;
+
+   if (!buf || !len)
+      return false;
+   if (!(json = rjson_open_buffer(buf, len)))
+      return false;
+
+   key[0] = '\0';
+   memset(&cur, 0, sizeof(cur));
+   while ((tok = rjson_next(json)) != RJSON_DONE && tok != RJSON_ERROR)
+   {
+      unsigned depth = rjson_get_context_depth(json);
+      if (tok == RJSON_OBJECT && depth == 2)
+      {
+         memset(&cur, 0, sizeof(cur));
+         in_item = true;
+         key[0]  = '\0';
+      }
+      else if (tok == RJSON_OBJECT_END && depth == 1 && in_item)
+      {
+         romm_fw_list_push(out, &cur);
+         in_item = false;
+         key[0]  = '\0';
+      }
+      else if (in_item && depth == 2 && rjson_get_context_type(json) == RJSON_OBJECT)
+      {
+         size_t slen = 0;
+         if ((rjson_get_context_count(json) & 1u) == 1u && tok == RJSON_STRING)
+         {
+            const char *s = rjson_get_string(json, &slen);
+            strlcpy(key, s ? s : "", sizeof(key));
+         }
+         else
+         {
+            if (strcmp(key, "id") == 0 && tok == RJSON_NUMBER)
+            {
+               const char *s = rjson_get_string(json, &slen);
+               cur.id = romm_parse_i64(s, slen);
+            }
+            else if (strcmp(key, "file_name") == 0 && tok == RJSON_STRING)
+            {
+               const char *s = rjson_get_string(json, &slen);
+               strlcpy(cur.file_name, s ? s : "", sizeof(cur.file_name));
+            }
+            else if (strcmp(key, "missing_from_fs") == 0
+                  && (tok == RJSON_TRUE || tok == RJSON_FALSE))
+               cur.missing_from_fs = (tok == RJSON_TRUE);
+            key[0] = '\0';
+         }
+      }
+   }
+   rjson_free(json);
+   return tok == RJSON_DONE;
+}
+
+static bool romm_parse_platforms_firmware(const char *buf, size_t len,
+      const char *target, int64_t *platform_id_out, int64_t *fw_count_out,
+      romm_fw_list_t *out)
+{
+   rjson_t *json;
+   char plat_key[64], fw_key[64];
+   char cur_fs_slug[NAME_MAX_LENGTH], cur_slug[NAME_MAX_LENGTH];
+   int64_t cur_id = 0, cur_fw_count = 0;
+   romm_fw_list_t cur_fw;
+   romm_fw_entry_t fw_item;
+   bool in_plat = false, in_fw_arr = false, in_fw_item = false;
+   bool exact_matched = false, fallback_matched = false;
+   enum rjson_type tok;
+
+   if (!buf || !len || !target || !*target)
+      return false;
+   if (!(json = rjson_open_buffer(buf, len)))
+      return false;
+
+   plat_key[0] = fw_key[0] = cur_fs_slug[0] = cur_slug[0] = '\0';
+   memset(&cur_fw, 0, sizeof(cur_fw));
+   memset(&fw_item, 0, sizeof(fw_item));
+
+   while ((tok = rjson_next(json)) != RJSON_DONE && tok != RJSON_ERROR)
+   {
+      unsigned depth = rjson_get_context_depth(json);
+      if (tok == RJSON_OBJECT && depth == 2)
+      {
+         in_plat        = true;
+         in_fw_arr      = false;
+         in_fw_item     = false;
+         cur_id         = 0;
+         cur_fw_count   = 0;
+         cur_fs_slug[0] = '\0';
+         cur_slug[0]    = '\0';
+         plat_key[0]    = '\0';
+         romm_fw_list_free(&cur_fw);
+      }
+      else if (tok == RJSON_OBJECT_END && depth == 1 && in_plat)
+      {
+         bool is_exact    = cur_fs_slug[0] && strcmp(cur_fs_slug, target) == 0;
+         bool is_fallback = !exact_matched && !fallback_matched
+               && cur_slug[0] && strcmp(cur_slug, target) == 0;
+         if (is_exact || is_fallback)
+         {
+            romm_fw_list_free(out);
+            *out              = cur_fw;
+            memset(&cur_fw, 0, sizeof(cur_fw));
+            *platform_id_out  = cur_id;
+            *fw_count_out     = cur_fw_count;
+            if (is_exact)
+               exact_matched = true;
+            else
+               fallback_matched = true;
+         }
+         else
+            romm_fw_list_free(&cur_fw);
+         in_plat     = false;
+         in_fw_arr   = false;
+         in_fw_item  = false;
+         plat_key[0] = '\0';
+         if (exact_matched)
+            break;
+      }
+      else if (in_plat && depth == 2 && rjson_get_context_type(json) == RJSON_OBJECT)
+      {
+         size_t slen = 0;
+         if ((rjson_get_context_count(json) & 1u) == 1u && tok == RJSON_STRING)
+         {
+            const char *s = rjson_get_string(json, &slen);
+            strlcpy(plat_key, s ? s : "", sizeof(plat_key));
+         }
+         else
+         {
+            if (strcmp(plat_key, "id") == 0 && tok == RJSON_NUMBER)
+            {
+               const char *s = rjson_get_string(json, &slen);
+               cur_id = romm_parse_i64(s, slen);
+            }
+            else if (strcmp(plat_key, "fs_slug") == 0 && tok == RJSON_STRING)
+            {
+               const char *s = rjson_get_string(json, &slen);
+               strlcpy(cur_fs_slug, s ? s : "", sizeof(cur_fs_slug));
+            }
+            else if (strcmp(plat_key, "slug") == 0 && tok == RJSON_STRING)
+            {
+               const char *s = rjson_get_string(json, &slen);
+               strlcpy(cur_slug, s ? s : "", sizeof(cur_slug));
+            }
+            else if (strcmp(plat_key, "firmware_count") == 0 && tok == RJSON_NUMBER)
+            {
+               const char *s = rjson_get_string(json, &slen);
+               cur_fw_count = romm_parse_i64(s, slen);
+            }
+            plat_key[0] = '\0';
+         }
+      }
+      else if (in_plat && tok == RJSON_ARRAY && depth == 3
+            && strcmp(plat_key, "firmware") == 0)
+      {
+         in_fw_arr   = true;
+         plat_key[0] = '\0';
+      }
+      else if (in_fw_arr && tok == RJSON_ARRAY_END && depth == 2)
+      {
+         in_fw_arr  = false;
+         in_fw_item = false;
+      }
+      else if (in_fw_arr && tok == RJSON_OBJECT && depth == 4)
+      {
+         memset(&fw_item, 0, sizeof(fw_item));
+         in_fw_item = true;
+         fw_key[0]  = '\0';
+      }
+      else if (in_fw_item && tok == RJSON_OBJECT_END && depth == 3)
+      {
+         romm_fw_list_push(&cur_fw, &fw_item);
+         in_fw_item = false;
+         fw_key[0]  = '\0';
+      }
+      else if (in_fw_item && depth == 4 && rjson_get_context_type(json) == RJSON_OBJECT)
+      {
+         size_t slen = 0;
+         if ((rjson_get_context_count(json) & 1u) == 1u && tok == RJSON_STRING)
+         {
+            const char *s = rjson_get_string(json, &slen);
+            strlcpy(fw_key, s ? s : "", sizeof(fw_key));
+         }
+         else
+         {
+            if (strcmp(fw_key, "id") == 0 && tok == RJSON_NUMBER)
+            {
+               const char *s = rjson_get_string(json, &slen);
+               fw_item.id = romm_parse_i64(s, slen);
+            }
+            else if (strcmp(fw_key, "file_name") == 0 && tok == RJSON_STRING)
+            {
+               const char *s = rjson_get_string(json, &slen);
+               strlcpy(fw_item.file_name, s ? s : "", sizeof(fw_item.file_name));
+            }
+            else if (strcmp(fw_key, "missing_from_fs") == 0
+                  && (tok == RJSON_TRUE || tok == RJSON_FALSE))
+               fw_item.missing_from_fs = (tok == RJSON_TRUE);
+            fw_key[0] = '\0';
+         }
+      }
+   }
+
+   romm_fw_list_free(&cur_fw);
+   rjson_free(json);
+   return tok != RJSON_ERROR && (exact_matched || fallback_matched);
+}
+
+static void romm_sync_firmware(romm_job_t *job, const char *platform)
+{
+   romm_fw_list_t list;
+   int64_t platform_id = 0, fw_count = 0;
+   size_t i;
+   int len;
+
+   if (retro_atomic_load_acquire_int(&job->cancel)
+         || !job->system_dir[0] || !platform || !*platform)
+      return;
+
+   memset(&list, 0, sizeof(list));
+   len = snprintf(job->url, sizeof(job->url), "%s" ROMM_PLATFORMS_API, job->origin);
+   if (len <= 0 || (size_t)len >= sizeof(job->url))
+      return;
+
+   job->used     = 0;
+   job->json_get = true;
+   if (!romm_request(job, false) || !job->xml || !job->used)
+   {
+      job->json_get = false;
+      return;
+   }
+   job->json_get = false;
+
+   if (!romm_parse_platforms_firmware(job->xml, job->used, platform,
+            &platform_id, &fw_count, &list))
+   {
+      romm_fw_list_free(&list);
+      return;
+   }
+
+   if (list.count == 0 && fw_count > 0 && platform_id > 0
+         && !retro_atomic_load_acquire_int(&job->cancel))
+   {
+      len = snprintf(job->url, sizeof(job->url),
+            "%s" ROMM_FIRMWARE_API "?platform_id=%lld",
+            job->origin, (long long)platform_id);
+      if (len > 0 && (size_t)len < sizeof(job->url))
+      {
+         job->used     = 0;
+         job->json_get = true;
+         if (romm_request(job, false) && job->xml && job->used)
+            romm_parse_firmware_list(job->xml, job->used, &list);
+         job->json_get = false;
+      }
+   }
+
+   if (list.count == 0)
+   {
+      romm_fw_list_free(&list);
+      return;
+   }
+
+   if (!path_is_directory(job->system_dir) && !path_mkdir(job->system_dir))
+   {
+      romm_fw_list_free(&list);
+      return;
+   }
+
+   for (i = 0; i < list.count; i++)
+   {
+      char enc_name[NAME_MAX_LENGTH * 3];
+      char dest[PATH_MAX_LENGTH];
+      bool ok;
+
+      if (retro_atomic_load_acquire_int(&job->cancel))
+         break;
+
+      fill_pathname_join_special(dest, job->system_dir,
+            list.items[i].file_name, sizeof(dest));
+      if (path_is_valid(dest) && !path_is_directory(dest)
+            && path_get_size(dest) > 0)
+         continue;
+
+      net_http_urlencode_to(enc_name, sizeof(enc_name), list.items[i].file_name);
+      len = snprintf(job->url, sizeof(job->url),
+            "%s" ROMM_FIRMWARE_API "/%lld/content/%s",
+            job->origin, (long long)list.items[i].id, enc_name);
+      if (len <= 0 || (size_t)len >= sizeof(job->url))
+         continue;
+
+      job->output = filestream_open_atomic(dest);
+      if (!job->output)
+         continue;
+      job->fw_download = true;
+      ok = romm_request(job, true);
+      job->fw_download = false;
+      if (retro_atomic_load_acquire_int(&job->cancel))
+         ok = false;
+      ok = (filestream_commit_atomic(job->output, dest, ok) == 0) && ok;
+      job->output = NULL;
+
+      if (ok)
+         RARCH_LOG("[RomM] Downloaded firmware \"%s\" for %s.\n",
+               list.items[i].file_name, platform);
+      else
+         RARCH_WARN("[RomM] Could not download firmware \"%s\" for %s.\n",
+               list.items[i].file_name, platform);
+   }
+
+   romm_fw_list_free(&list);
+}
+
 static bool romm_load(romm_job_t *job)
 {
    char platform[NAME_MAX_LENGTH];
@@ -1098,6 +1479,7 @@ static bool romm_load(romm_job_t *job)
    /* 1. Prefer a local ROM if present in the content directory. */
    if (romm_find_local(job, platform, name, job->file, sizeof(job->file)))
    {
+      romm_sync_firmware(job, platform);
       RARCH_LOG("[RomM] Using local content \"%s\".\n", job->file);
       return true;
    }
@@ -1121,6 +1503,7 @@ static bool romm_load(romm_job_t *job)
       fill_pathname_join_special(job->scratch, job->entry_dir,
             ROMM_URI_MARKER, sizeof(job->scratch));
       filestream_write_file(job->scratch, job->uri, strlen(job->uri));
+      romm_sync_firmware(job, platform);
       RARCH_LOG("[RomM] Using cached content \"%s\".\n", job->file);
       return true;
    }
@@ -1202,6 +1585,7 @@ static bool romm_load(romm_job_t *job)
       return false;
    }
 
+   romm_sync_firmware(job, platform);
    romm_scan_sources(job);
    RARCH_LOG("[RomM] Download complete.\n");
    return true;
